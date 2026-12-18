@@ -314,6 +314,10 @@ pub struct TestEnv {
     // testutils generator) means raw handles obtained through `env()` can
     // never shift the sequence `TestEnv::address()` issues from.
     address_counter: Cell<u64>,
+    // Separate deterministic stream for account-type addresses (issue #678).
+    // Kept independent so account-address generation does not affect the
+    // existing contract-address sequence.
+    account_address_counter: Cell<u64>,
     labels: Mutex<LabelStore>,
 }
 
@@ -581,6 +585,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: LedgerDefaults::default(),
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -612,6 +617,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: defaults,
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -642,6 +648,7 @@ impl TestEnv {
             close_interval_secs: None,
             ledger_defaults: defaults,
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -698,6 +705,7 @@ impl TestEnv {
             close_interval_secs: self.close_interval_secs,
             ledger_defaults: self.ledger_defaults.clone(),
             address_counter: Cell::new(0),
+            account_address_counter: Cell::new(0),
             labels: Mutex::new(LabelStore::default()),
         }
     }
@@ -744,6 +752,7 @@ impl TestEnv {
     pub fn reset(&mut self) {
         self.env = Self::fresh_env_with_defaults(&self.ledger_defaults);
         self.address_counter.set(0);
+        self.account_address_counter.set(0);
         if let Ok(store) = self.labels.get_mut() {
             store.address_to_label.clear();
             store.label_to_address.clear();
@@ -910,14 +919,21 @@ impl TestEnv {
     /// assert_eq!(env.address_for_label("alice"), Some(alice));
     /// ```
     pub fn address_with_label(&self, label: &str) -> Address {
+        self.try_address_with_label(label)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Checked variant of [`TestEnv::address_with_label`].
+    ///
+    /// Returns `Err(TestkitError::Misuse)` when `label` is empty/whitespace-only
+    /// or when the label is already in use. A rejected label does **not** consume
+    /// a generator position, so the next generated address is unaffected.
+    pub fn try_address_with_label(&self, label: &str) -> Result<Address, TestkitError> {
         let trimmed = label.trim();
         if trimmed.is_empty() {
-            panic!(
-                "{}",
-                TestkitError::Misuse(
-                    "address label cannot be empty or whitespace-only".to_string()
-                )
-            );
+            return Err(TestkitError::Misuse(
+                "address label cannot be empty or whitespace-only".to_string(),
+            ));
         }
 
         let mut store = self
@@ -926,10 +942,9 @@ impl TestEnv {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if store.label_to_address.contains_key(label) {
-            panic!(
-                "{}",
-                TestkitError::Misuse(format!("address label '{label}' is already in use"))
-            );
+            return Err(TestkitError::Misuse(format!(
+                "address label '{label}' is already in use"
+            )));
         }
 
         let addr = self.address();
@@ -939,7 +954,7 @@ impl TestEnv {
         store
             .label_to_address
             .insert(label.to_string(), addr.clone());
-        addr
+        Ok(addr)
     }
 
     /// Alias for [`TestEnv::address_with_label`].
@@ -1381,6 +1396,88 @@ impl TestEnv {
         FixtureBuilder::new()
     }
 
+    /// Generate a deterministic account-type address from this environment's stream.
+    ///
+    /// Unlike [`TestEnv::address`], which returns a contract (`ScAddress::Contract`)
+    /// address, this returns an account (`ScAddress::Account`) address derived from the
+    /// same seed/counter discipline. It uses a separate per-environment counter so
+    /// drawing account addresses does not shift the existing contract-address stream
+    /// (and vice versa).
+    pub fn account_address(&self) -> Address {
+        let next = match self.account_address_counter.get().checked_add(1) {
+            Some(next) => next,
+            None => panic!(
+                "{}",
+                TestkitError::misuse(
+                    "account address counter exhausted: this TestEnv has already issued u64::MAX account addresses"
+                )
+            ),
+        };
+        self.account_address_counter.set(next);
+        let mut bytes = [0u8; 32];
+        // Namespace differs from contract-address stream to keep streams disjoint.
+        let mut seed_bytes = self.seed.to_be_bytes();
+        seed_bytes[0] ^= 0xA5;
+        bytes[0..8].copy_from_slice(&seed_bytes);
+        bytes[8..16].copy_from_slice(&next.to_be_bytes());
+        use soroban_sdk::xdr::{AccountId, PublicKey, Uint256};
+        let addr = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes))));
+        Address::try_from_val(&self.env, &addr).unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                TestkitError::misuse(format!("failed to construct a generated account address: {e:?}"))
+            )
+        })
+    }
+
+    /// Preview a deterministic contract address at a given 1-based stream position
+    /// without consuming the generator.
+    ///
+    /// Position `1` corresponds to the next value returned by [`TestEnv::address`]
+    /// on a fresh/reset stream. Returns `Err(TestkitError::Misuse)` when `position == 0`.
+    /// Preview does not affect generator position and does not register labels.
+    pub fn try_preview_address(&self, position: u64) -> Result<Address, TestkitError> {
+        if position == 0 {
+            return Err(TestkitError::misuse(
+                "address preview position must be at least 1 (1-based stream position)",
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&self.seed.to_be_bytes());
+        bytes[8..16].copy_from_slice(&position.to_be_bytes());
+        Address::try_from_val(&self.env, &ScAddress::Contract(ContractId(Hash(bytes)))).map_err(
+            |e| TestkitError::misuse(format!("failed to preview generated address: {e:?}")),
+        )
+    }
+
+    /// Panicking variant of [`TestEnv::try_preview_address`].
+    pub fn preview_address(&self, position: u64) -> Address {
+        self.try_preview_address(position)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// List registered address labels in stable insertion order.
+    ///
+    /// Returns owned `(label, address)` pairs for labeled addresses only.
+    /// Anonymous addresses are excluded. The returned list is a snapshot and
+    /// remains usable after later environment changes/reset.
+    pub fn registered_labels(&self) -> Vec<(String, Address)> {
+        let store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store
+            .address_to_label
+            .iter()
+            .map(|(addr, label)| (label.clone(), addr.clone()))
+            .collect()
+    }
+
+    /// Return the current stream position of the seeded account-address generator.
+    pub fn account_generator_position(&self) -> u64 {
+        self.account_address_counter.get()
+    }
+
     /// Return the current stream position of the seeded address generator.
     ///
     /// Every call to [`TestEnv::address`] advances the generator position by 1.
@@ -1456,6 +1553,17 @@ impl TestEnv {
             ));
         }
         self.address_counter.set(position);
+        Ok(())
+    }
+
+    /// Reset the account-address generator stream to a specific position.
+    pub fn try_reset_account_generator_to(&self, position: u64) -> Result<(), TestkitError> {
+        if position == u64::MAX {
+            return Err(TestkitError::misuse(
+                "cannot reset account generator to exhausted position u64::MAX",
+            ));
+        }
+        self.account_address_counter.set(position);
         Ok(())
     }
 
