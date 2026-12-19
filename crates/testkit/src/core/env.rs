@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -263,6 +263,29 @@ impl EnvMetadata {
 struct LabelStore {
     address_to_label: Vec<(Address, String)>,
     label_to_address: HashMap<String, Address>,
+    label_positions: HashMap<String, u64>,
+}
+
+impl LabelStore {
+    /// Evict every label whose address was generated at generator offset `>= position`,
+    /// preserving earlier labels and preventing generator rewinds from aliasing
+    /// two labels onto the same replayed address.
+    fn truncate_from(&mut self, position: u64) {
+        let evicted: Vec<String> = self
+            .label_positions
+            .iter()
+            .filter_map(|(label, &pos)| (pos >= position).then(|| label.clone()))
+            .collect();
+        for label in evicted {
+            self.label_positions.remove(&label);
+            if let Some(addr) = self.label_to_address.remove(&label) {
+                self.address_to_label
+                    .retain(|(existing_addr, existing_label)| {
+                        !(existing_addr == &addr && existing_label == &label)
+                    });
+            }
+        }
+    }
 }
 
 /// A wrapper around [`soroban_sdk::Env`] that carries testkit state
@@ -279,7 +302,8 @@ struct LabelStore {
 /// Generated addresses in `TestEnv` can optionally have human-readable labels:
 ///
 /// - **When a label is provided** (via [`TestEnv::address_with_label`] or [`TestEnv::address_labeled`]):
-///   The generated address is associated with the given label string. The label can be inspected
+///   Leading and trailing whitespace is removed, while interior whitespace is preserved. The
+///   normalized label is associated with the generated address and can be inspected
 ///   using [`TestEnv::label_of`], and the address can be looked up by label using [`TestEnv::address_for_label`].
 /// - **When no label is provided** (via [`TestEnv::address`]): Address generation behavior is
 ///   unchanged; a fresh random address is generated without any associated label.
@@ -494,21 +518,18 @@ impl<F: TestFixture> FixtureBuilder<F> {
 
     /// Attempt to build the configured fixture, returning [`TestkitError::Misuse`] if validation fails.
     pub fn try_build(self) -> Result<F, TestkitError> {
-        let mut env = match self.seed {
-            Some(seed) => TestEnv::with_seed(seed),
-            None => TestEnv::new(),
-        };
-
-        if self.ledger_defaults.timestamp.is_some()
+        let has_ledger_overrides = self.ledger_defaults.timestamp.is_some()
             || self.ledger_defaults.sequence_number.is_some()
             || self.ledger_defaults.protocol_version.is_some()
-            || self.ledger_defaults.base_reserve.is_some()
-        {
-            env = TestEnv::with_ledger_defaults(self.ledger_defaults);
-            if let Some(seed) = self.seed {
-                env.seed = seed;
+            || self.ledger_defaults.base_reserve.is_some();
+        let mut env = match (self.seed, has_ledger_overrides) {
+            (Some(seed), true) => {
+                TestEnv::with_ledger_defaults_and_seed(self.ledger_defaults, seed)
             }
-        }
+            (Some(seed), false) => TestEnv::with_seed(seed),
+            (None, true) => TestEnv::with_ledger_defaults(self.ledger_defaults),
+            (None, false) => TestEnv::new(),
+        };
 
         if let Some(ci) = self.close_interval_secs {
             if ci == 0 {
@@ -519,14 +540,24 @@ impl<F: TestFixture> FixtureBuilder<F> {
             env.set_close_interval_override(ci);
         }
 
-        for label in self.labels {
+        let mut normalized = Vec::with_capacity(self.labels.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.labels.len());
+        for label in &self.labels {
             let trimmed = label.trim();
             if trimmed.is_empty() {
                 return Err(TestkitError::misuse(
                     "address label cannot be empty or whitespace-only",
                 ));
             }
-            env.address_with_label(trimmed);
+            if !seen.insert(trimmed.to_string()) {
+                return Err(TestkitError::misuse(format!(
+                    "duplicate fixture account label '{trimmed}'"
+                )));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        for label in normalized {
+            env.address_with_label(&label);
         }
 
         Ok(F::from_env(env))
@@ -752,11 +783,19 @@ impl TestEnv {
     pub fn reset(&mut self) {
         self.env = Self::fresh_env_with_defaults(&self.ledger_defaults);
         self.address_counter.set(0);
-        self.account_address_counter.set(0);
+ fix/label-reset-batch-preflight-handover-fixture
+        // Replace the store rather than clearing it through the lock: a
+        // panic while the lock was held (for example a duplicate label
+        // caught with catch_unwind) poisons it, and stale labels must not
+        // survive the reset either way.
+        self.labels = Mutex::new(LabelStore::default());
+
         if let Ok(store) = self.labels.get_mut() {
             store.address_to_label.clear();
             store.label_to_address.clear();
+            store.label_positions.clear();
         }
+ main
     }
 
     /// Build the raw SDK environment every `TestEnv` starts from. Shared by
@@ -893,10 +932,10 @@ impl TestEnv {
     ///
     /// # User-facing behavior
     ///
-    /// - **When a label is provided**: Generates a fresh address, registers the label
-    ///   association in this environment, and returns the address. The label can
-    ///   subsequently be retrieved via [`TestEnv::label_of`], and the address can be
-    ///   looked up via [`TestEnv::address_for_label`].
+    /// - **When a label is provided**: Generates a fresh address and registers it under
+    ///   the label after removing leading and trailing whitespace. Interior whitespace
+    ///   is preserved. Lookups through [`TestEnv::address_for_label`] apply the same
+    ///   normalization.
     /// - **When no label is provided** (via [`TestEnv::address`]): Existing address
     ///   generation behavior is preserved; the address is generated without any label.
     /// - **Label exposure**: Labels are represented as `&str` / `String` values and exposed
@@ -919,21 +958,14 @@ impl TestEnv {
     /// assert_eq!(env.address_for_label("alice"), Some(alice));
     /// ```
     pub fn address_with_label(&self, label: &str) -> Address {
-        self.try_address_with_label(label)
-            .unwrap_or_else(|e| panic!("{e}"))
-    }
-
-    /// Checked variant of [`TestEnv::address_with_label`].
-    ///
-    /// Returns `Err(TestkitError::Misuse)` when `label` is empty/whitespace-only
-    /// or when the label is already in use. A rejected label does **not** consume
-    /// a generator position, so the next generated address is unaffected.
-    pub fn try_address_with_label(&self, label: &str) -> Result<Address, TestkitError> {
-        let trimmed = label.trim();
-        if trimmed.is_empty() {
-            return Err(TestkitError::Misuse(
-                "address label cannot be empty or whitespace-only".to_string(),
-            ));
+        let label = label.trim();
+        if label.is_empty() {
+            panic!(
+                "{}",
+                TestkitError::Misuse(
+                    "address label cannot be empty or whitespace-only".to_string()
+                )
+            );
         }
 
         let mut store = self
@@ -947,14 +979,22 @@ impl TestEnv {
             )));
         }
 
+        let pos = self.address_counter.get();
         let addr = self.address();
+        // Defense-in-depth: ensure a replayed address never retains a stale reverse mapping.
+        if let Some(idx) = store.address_to_label.iter().position(|(a, _)| a == &addr) {
+            let (_, stale_label) = store.address_to_label.remove(idx);
+            store.label_to_address.remove(&stale_label);
+            store.label_positions.remove(&stale_label);
+        }
         store
             .address_to_label
             .push((addr.clone(), label.to_string()));
         store
             .label_to_address
             .insert(label.to_string(), addr.clone());
-        Ok(addr)
+        store.label_positions.insert(label.to_string(), pos);
+        addr
     }
 
     /// Alias for [`TestEnv::address_with_label`].
@@ -998,8 +1038,9 @@ impl TestEnv {
 
     /// Look up a generated address by its human-readable label, if any.
     ///
-    /// Returns `Some(address)` if an address was generated with `label`, or `None`
-    /// if no address in this environment has that label.
+    /// Leading and trailing whitespace is removed from `label` before lookup;
+    /// interior whitespace remains significant. Returns `Some(address)` if a
+    /// matching label exists, or `None` otherwise.
     ///
     /// # Example
     ///
@@ -1016,7 +1057,7 @@ impl TestEnv {
             .labels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        store.label_to_address.get(label).cloned()
+        store.label_to_address.get(label.trim()).cloned()
     }
 
     /// Alias for [`TestEnv::address_for_label`].
@@ -1051,7 +1092,11 @@ impl TestEnv {
         self.try_addresses(n).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// Return an infinite iterator yielding fresh, distinct [`Address`] values.
+    /// Return an iterator yielding fresh, distinct [`Address`] values.
+    ///
+    /// Address iterators and their clones share this environment's address stream.
+    /// After the counter reaches `u64::MAX`, another address request panics with
+    /// [`TestkitError::Misuse`] instead of reporting exhaustion as `None`.
     ///
     /// # Example
     ///
@@ -1089,6 +1134,9 @@ impl TestEnv {
     /// Returns a [`TestkitError::Misuse`] if:
     /// - `n == 0`: requesting zero addresses indicates a test setup error.
     /// - `n > MAX_ADDRESS_BATCH_SIZE`: batch size exceeds the allowed threshold.
+    /// - fewer than `n` addresses remain before the stream is exhausted. The
+    ///   check runs before any address is drawn, so a failed call leaves the
+    ///   generator position unchanged.
     ///
     /// # Example
     ///
@@ -1113,6 +1161,12 @@ impl TestEnv {
                 "requested address batch size {n} exceeds the maximum limit of {MAX_ADDRESS_BATCH_SIZE}"
             )));
         }
+        let remaining = u64::MAX - self.address_counter.get();
+        if u64::try_from(n).unwrap_or(u64::MAX) > remaining {
+            return Err(TestkitError::Misuse(format!(
+                "address counter exhausted: requested {n} addresses but only {remaining} remain in this TestEnv's stream"
+            )));
+        }
         Ok((0..n).map(|_| self.address()).collect())
     }
 
@@ -1120,7 +1174,8 @@ impl TestEnv {
     ///
     /// # Errors
     ///
-    /// Returns [`TestkitError::Misuse`] if `n == 0` or `n > MAX_ADDRESS_BATCH_SIZE`.
+    /// Returns [`TestkitError::Misuse`] if `n == 0`, `n > MAX_ADDRESS_BATCH_SIZE`,
+    /// or fewer than `n` addresses remain in the stream.
     ///
     /// # Example
     ///
@@ -1247,18 +1302,17 @@ impl TestEnv {
     /// assert!(env.try_actors(&["alice", "alice"]).is_err());
     /// ```
     pub fn try_actors(&self, names: &[&str]) -> Result<Vec<Actor>, TestkitError> {
-        for (i, &name) in names.iter().enumerate() {
+        let mut seen = HashSet::with_capacity(names.len());
+        for &name in names {
             if name.trim().is_empty() {
                 return Err(TestkitError::Misuse(
                     "actor name cannot be empty or only whitespace".into(),
                 ));
             }
-            for &earlier in &names[..i] {
-                if earlier == name {
-                    return Err(TestkitError::Misuse(format!(
-                        "duplicate actor name {name:?} in batch request"
-                    )));
-                }
+            if !seen.insert(name) {
+                return Err(TestkitError::Misuse(format!(
+                    "duplicate actor name {name:?} in batch request"
+                )));
             }
         }
         Ok(names
@@ -1514,6 +1568,11 @@ impl TestEnv {
     /// ```
     pub fn reset_generator(&self) {
         self.address_counter.set(0);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(0);
     }
 
     /// Attempt to reset the seeded generator to the initial position, returning `Ok(())`.
@@ -1553,6 +1612,11 @@ impl TestEnv {
             ));
         }
         self.address_counter.set(position);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(position);
         Ok(())
     }
 
@@ -1862,11 +1926,15 @@ impl PartialEq<Actor> for Address {
     }
 }
 
-/// An infinite iterator yielding fresh, distinct [`Address`] values on each step.
+/// An iterator yielding fresh, distinct [`Address`] values from its environment's
+/// shared address stream.
 ///
 /// Standard iterator adapters such as [`.take(n)`](Iterator::take) can be chained
 /// directly onto `AddressIter` to produce a stream of addresses without needing
 /// to allocate an intermediate vector.
+/// Clones share the same stream and consume it interleaved. After the counter
+/// reaches `u64::MAX`, another address request panics with
+/// [`TestkitError::Misuse`] rather than returning `None`.
 ///
 /// # Example
 ///
@@ -1941,7 +2009,8 @@ impl<'a> Iterator for AddressIter<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (usize::MAX, None)
+        // Other handles can consume or reset this shared stream between calls.
+        (0, None)
     }
 }
 
@@ -2691,11 +2760,19 @@ mod tests {
         let env = TestEnv::new();
         let iter = env.address_iter();
         let (lower, upper) = iter.size_hint();
-        assert_eq!(lower, usize::MAX);
+        assert_eq!(lower, 0);
         assert_eq!(upper, None);
 
         let mut iter_clone = iter.clone();
         assert!(iter_clone.next().is_some());
+        assert_eq!(iter.size_hint(), (0, None));
+    }
+
+    #[test]
+    fn address_iter_size_hint_is_conservative_at_terminal_position() {
+        let env = TestEnv::new();
+        env.try_reset_generator_to(u64::MAX - 1).unwrap();
+        assert_eq!(env.address_iter().size_hint(), (0, None));
     }
 
     // --- Checked address batch API (#38) --------------------------------

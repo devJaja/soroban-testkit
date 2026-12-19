@@ -482,6 +482,11 @@ impl TestToken {
     /// holders the testkit funded, the same population [`TestToken::total_tracked`]
     /// sums over.
     ///
+    /// To check a transfer recipient, read its live balance, or name it in
+    /// [`TestToken::snapshot_accounts`] and compare snapshots with
+    /// [`TokenSnapshot::diff`]. Membership in this list does not follow
+    /// transfers (#717).
+    ///
     /// # Example
     ///
     /// ```
@@ -784,23 +789,28 @@ impl TestToken {
     {
         let items: Vec<_> = allocations.into_iter().collect();
         let mut raw_items = Vec::with_capacity(items.len());
-        for item in &items {
+        // Every row is converted before any mint, so a bad row later in the
+        // batch is reported with its index and nothing is minted (#718).
+        for (index, item) in items.iter().enumerate() {
             let amount = item.amount();
             let to = item.recipient();
             if amount < 0 {
                 return Err(TestkitError::Misuse(format!(
                     "cannot mint negative amount {amount} to {to:?}"
-                )));
+                ))
+                .with_context(format!("allocation {index} (to {to:?})")));
             }
             let raw = self.to_base_units(amount).map_err(|err| {
                 TestkitError::Misuse(format!(
                     "mint_many({amount}) overflows i128 once converted to base units: {err}"
                 ))
+                .with_context(format!("allocation {index} (to {to:?})"))
             })?;
             raw_items.push((to, raw));
         }
-        for (to, raw) in raw_items {
-            self.try_mint_raw(to, raw)?;
+        for (index, (to, raw)) in raw_items.into_iter().enumerate() {
+            self.try_mint_raw(to, raw)
+                .map_err(|err| err.with_context(format!("allocation {index} (to {to:?})")))?;
         }
         Ok(())
     }
@@ -843,17 +853,40 @@ impl TestToken {
         I::Item: MintAllocation,
     {
         let items: Vec<_> = allocations.into_iter().collect();
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             let amount = item.amount();
             let to = item.recipient();
             if amount < 0 {
                 return Err(TestkitError::Misuse(format!(
                     "cannot mint negative amount {amount} to {to:?}"
-                )));
+                ))
+                .with_context(format!("allocation {index} (to {to:?})")));
             }
+        }
+ fix/tokens-717-718-719-720
+        for (index, item) in items.into_iter().enumerate() {
+            let to = item.recipient();
+            self.try_mint_raw(to, item.amount())
+                .map_err(|err| err.with_context(format!("allocation {index} (to {to:?})")))?;
+
+        // Preflight the cumulative tracked total before the first SAC call, so an
+        // overflowing batch leaves recipients, supply and holders unchanged (#711).
+        // Runtime contract failures (traps, auth) are still reported per call by
+        // `try_mint_raw`; a failure there can leave earlier allocations applied.
+        let current = self.total_tracked.get();
+        let mut projected = current;
+        for item in &items {
+            projected = projected.checked_add(item.amount()).ok_or_else(|| {
+                TestkitError::Misuse(format!(
+                    "batch mint would overflow tracked supply: current total {current}, adding {} base units for {:?} overflows",
+                    item.amount(),
+                    item.recipient()
+                ))
+            })?;
         }
         for item in items {
             self.try_mint_raw(item.recipient(), item.amount())?;
+ main
         }
         Ok(())
     }
@@ -1086,10 +1119,30 @@ impl TestToken {
         I: IntoIterator,
         I::Item: BalanceDeltaAllocation,
     {
-        let deltas: Vec<(Address, i128)> = expected_deltas
+        let raw: Vec<(Address, i128)> = expected_deltas
             .into_iter()
             .map(|item| (item.account().clone(), item.expected_delta()))
             .collect();
+        // Reject conflicting expectations for one account before running `f`.
+        // Identical duplicates are checked once (#714).
+        let mut expected: BTreeMap<Address, i128> = BTreeMap::new();
+        for (addr, delta) in raw {
+            match expected.get(&addr) {
+                Some(&prev) if prev != delta => {
+                    panic!(
+                        "{}",
+                        TestkitError::Misuse(format!(
+                            "conflicting balance expectations for {addr:?}: {prev} and {delta} base units"
+                        ))
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    expected.insert(addr, delta);
+                }
+            }
+        }
+        let deltas: Vec<(Address, i128)> = expected.into_iter().collect();
         let before: Vec<(Address, i128, i128)> = deltas
             .iter()
             .map(|(addr, expected)| (addr.clone(), self.balance(addr), *expected))
@@ -1410,6 +1463,93 @@ impl TestToken {
             Err(_) => Err(TestkitError::AssertionFailed(format!(
                 "burn of {amount} base units from {from:?} trapped with panic"
             ))),
+        }
+    }
+
+    /// Attempt to move `amount` base units from `from` to `to` as `spender`,
+    /// drawing on the allowance `from` granted to `spender` (#719).
+    ///
+    /// Requires `spender`'s authorization. Returns `Err` when the allowance or
+    /// the balance is insufficient, or when authorization is missing. On error
+    /// no balance or allowance changes.
+    pub fn try_transfer_from(
+        &self,
+        spender: &Address,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(), TestkitError> {
+        let invoke_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TokenClient::new(&self.env, &self.address).try_transfer_from(spender, from, to, &amount)
+        }));
+
+        match invoke_res {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Err(err)) => Err(TestkitError::AssertionFailed(format!(
+                "transfer_from of {amount} base units from {from:?} to {to:?} as {spender:?} failed or trapped: {err:?}"
+            ))),
+            Ok(Ok(Err(err))) => Err(TestkitError::DecodeFailed(format!(
+                "transfer_from response decoding failed: {err:?}"
+            ))),
+            Err(_) => Err(TestkitError::AssertionFailed(format!(
+                "transfer_from of {amount} base units from {from:?} to {to:?} trapped with panic"
+            ))),
+        }
+    }
+
+    /// Move `amount` base units from `from` to `to` as `spender`, drawing on the
+    /// allowance. Panics if the call fails (#719).
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::AssertionFailed`] if the allowance or
+    /// balance is insufficient, or if authorization is missing.
+    pub fn transfer_from(&self, spender: &Address, from: &Address, to: &Address, amount: i128) {
+        if let Err(err) = self.try_transfer_from(spender, from, to, amount) {
+            panic!("{err}");
+        }
+    }
+
+    /// Attempt to burn `amount` base units from `owner` as `spender`, drawing on
+    /// the allowance `owner` granted to `spender` (#720).
+    ///
+    /// Requires `spender`'s authorization. Reduces both the owner's balance and
+    /// the remaining allowance. Tracked minted supply is not changed, the same as
+    /// [`TestToken::try_burn`].
+    pub fn try_burn_from(
+        &self,
+        spender: &Address,
+        owner: &Address,
+        amount: i128,
+    ) -> Result<(), TestkitError> {
+        let invoke_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TokenClient::new(&self.env, &self.address).try_burn_from(spender, owner, &amount)
+        }));
+
+        match invoke_res {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Err(err)) => Err(TestkitError::AssertionFailed(format!(
+                "burn_from of {amount} base units from {owner:?} as {spender:?} failed or trapped: {err:?}"
+            ))),
+            Ok(Ok(Err(err))) => Err(TestkitError::DecodeFailed(format!(
+                "burn_from response decoding failed: {err:?}"
+            ))),
+            Err(_) => Err(TestkitError::AssertionFailed(format!(
+                "burn_from of {amount} base units from {owner:?} as {spender:?} trapped with panic"
+            ))),
+        }
+    }
+
+    /// Burn `amount` base units from `owner` as `spender`. Panics if the call
+    /// fails (#720).
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::AssertionFailed`] if the allowance or
+    /// balance is insufficient, or if authorization is missing.
+    pub fn burn_from(&self, spender: &Address, owner: &Address, amount: i128) {
+        if let Err(err) = self.try_burn_from(spender, owner, amount) {
+            panic!("{err}");
         }
     }
 
@@ -1971,9 +2111,15 @@ impl TokenSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the snapshot has no primary
+    /// account, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance(), SAC_DECIMALS)
+        let raw = self.balance.ok_or_else(|| {
+            TestkitError::Misuse(
+                "snapshot has no primary account; use balance_of_whole(&address) instead".into(),
+            )
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The balance of `account` in **base units** (stroops) recorded in this snapshot.
@@ -2078,13 +2224,9 @@ impl TokenSnapshot {
                 balance_deltas.insert(addr.clone(), b2 - b1);
             }
         }
-        for (addr, b2) in &later.balances {
-            if !self.balances.contains_key(addr) {
-                if let Some(b1) = self.balances.get(addr) {
-                    balance_deltas.insert(addr.clone(), b2 - b1);
-                }
-            }
-        }
+        // An account present only in `later` has no earlier observation, so its
+        // delta is unknown. It is left out (balance_delta_of returns None) rather
+        // than treated as zero. A recorded zero is still reported as Some(0).
 
         TokenDiff {
             token: self.token.clone(),
@@ -2153,9 +2295,13 @@ impl TokenDiff {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the diff has no primary account
+    /// delta, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_delta_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance_delta(), SAC_DECIMALS)
+        let raw = self.balance_delta.ok_or_else(|| {
+            TestkitError::Misuse("diff has no primary account balance delta".into())
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The signed change in balance of `account` in **base units** (after minus before).
